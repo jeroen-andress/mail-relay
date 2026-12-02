@@ -1,0 +1,5 @@
+data/
+.env
+compose.postgres.yaml
+compose.sqlite.yaml
+compose.yaml
