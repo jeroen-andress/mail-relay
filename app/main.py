@@ -6,8 +6,8 @@ from sqlalchemy import select, func
 from app.database import SessionLocal, engine, Base
 from app.models import Mail, Setting
 from app.config import settings
-from app.schemas import MailCreate, SettingsUpdate, SettingsResponse, MailResponse, QueueOverview, QueuePage
-from app.service import get_settings, save_settings, worker_loop, encrypt_legacy_smtp_passwords, SMTP_SETTING_KEYS, smtp_env_config, retry_intervals_env_config
+from app.schemas import MailCreate, SettingsUpdate, SettingsResponse, MailResponse, QueueOverview, QueuePage, SMTPTestResponse
+from app.service import get_settings, save_settings, worker_loop, encrypt_legacy_smtp_passwords, SMTP_SETTING_KEYS, smtp_env_config, retry_intervals_env_config, expand_retry_schedule, test_smtp_connection
 
 stop_event = threading.Event()
 worker_thread = None
@@ -30,8 +30,8 @@ async def lifespan(app: FastAPI):
     stop_event.set()
     worker_thread.join(timeout=10)
 
-app = FastAPI(title="Mail-relay", version="1.5.0",
-              description="Persistent SMTP email delivery with a Queue, configurable databases, retry mechanism, and Queue monitoring.",
+app = FastAPI(title="Mail-relay", version="1.5.3",
+              description="Persistent SMTP email delivery with configurable databases, retry scheduling, SMTP diagnostics, and queue monitoring.",
               lifespan=lifespan)
 API_KEY = settings.api_key
 def check_api_key(x_api_key: str | None = Header(default=None)):
@@ -52,13 +52,13 @@ def health():
         db.execute(select(1))
     return {"status": "ok", "database": "connected", "database_dialect": engine.dialect.name}
 
-@app.post("/api/v1/emails", response_model=MailResponse, status_code=status.HTTP_202_ACCEPTED, tags=["E-Mails"], dependencies=[Depends(check_api_key)])
+@app.post("/api/v1/emails", response_model=MailResponse, status_code=status.HTTP_202_ACCEPTED, tags=["Emails"], dependencies=[Depends(check_api_key)])
 def enqueue_email(payload: MailCreate):
     with SessionLocal() as db:
         settings = get_settings(db)
         if not settings["retry_intervals_configured"]:
-            raise HTTPException(409, "Retry intervals have not been configured yet. Please set RETRY_INTERVALS_SECONDS or configure it via PATCH /api/v1/settings.")
-        schedule = list(settings["retry_intervals_seconds"])
+            raise HTTPException(409, "Retry offsets have not been configured. Set RETRY_INTERVALS_SECONDS or configure retry_intervals_seconds via PATCH /api/v1/settings.")
+        schedule = expand_retry_schedule(list(settings["retry_intervals_seconds"]), settings["retry_intervals_repeat"])
         created = datetime.now(timezone.utc)
         row = Mail(recipients=[str(x) for x in payload.to], cc=[str(x) for x in payload.cc], bcc=[str(x) for x in payload.bcc],
                    subject=payload.subject, text_body=payload.text, html_body=payload.html,
@@ -68,14 +68,28 @@ def enqueue_email(payload: MailCreate):
         db.add(row); db.commit(); db.refresh(row)
         return mail_out(row)
 
-@app.get("/api/v1/emails/{mail_id}", response_model=MailResponse, tags=["E-Mails"], dependencies=[Depends(check_api_key)])
+@app.get("/api/v1/emails/{mail_id}", response_model=MailResponse, tags=["Emails"], dependencies=[Depends(check_api_key)])
 def get_email(mail_id: int):
     with SessionLocal() as db:
         row = db.get(Mail, mail_id)
         if not row: raise HTTPException(404, "Email not found")
         return mail_out(row)
 
-@app.get("/api/v1/emails", response_model=QueuePage, tags=["E-Mails"], dependencies=[Depends(check_api_key)])
+@app.delete("/api/v1/emails/{mail_id}", tags=["Emails"], dependencies=[Depends(check_api_key)])
+def delete_email(mail_id: int):
+    with SessionLocal() as db:
+        statement = select(Mail).where(Mail.id == mail_id).with_for_update()
+        row = db.execute(statement).scalar_one_or_none()
+        if row is None:
+            raise HTTPException(404, "Email not found")
+        if row.status == "sending":
+            raise HTTPException(409, "An email currently being sent cannot be deleted")
+        db.delete(row)
+        db.commit()
+        return {"ok": True, "message": "Email deleted successfully."}
+
+
+@app.get("/api/v1/emails", response_model=QueuePage, tags=["Emails"], dependencies=[Depends(check_api_key)])
 def list_emails(status_filter: str | None = None, limit: int = Query(100, ge=1, le=500), offset: int = Query(0, ge=0)):
     allowed = {"queued", "sending", "sent", "failed"}
     if status_filter and status_filter not in allowed: raise HTTPException(422, "Invalid status filter")
@@ -99,7 +113,7 @@ def queue_overview():
 def queue_items(status_filter: str | None = None, limit: int = Query(100, ge=1, le=500), offset: int = Query(0, ge=0)):
     return list_emails(status_filter, limit, offset)
 
-@app.post("/api/v1/emails/{mail_id}/retry", response_model=MailResponse, tags=["E-Mails"], dependencies=[Depends(check_api_key)])
+@app.post("/api/v1/emails/{mail_id}/retry", response_model=MailResponse, tags=["Emails"], dependencies=[Depends(check_api_key)])
 def retry_email(mail_id: int):
     with SessionLocal() as db:
         row = db.get(Mail, mail_id)
@@ -107,14 +121,24 @@ def retry_email(mail_id: int):
         if row.status != "failed": raise HTTPException(409, "Only failed emails can be requeued")
         settings = get_settings(db)
         if not settings["retry_intervals_configured"]:
-            raise HTTPException(409, "Retry intervals are not configured")
+            raise HTTPException(409, "Retry offsets have not been configured")
         now = datetime.now(timezone.utc)
-        schedule = list(settings["retry_intervals_seconds"])
+        schedule = expand_retry_schedule(list(settings["retry_intervals_seconds"]), settings["retry_intervals_repeat"])
         row.status = "queued"; row.attempts = 0; row.max_attempts = len(schedule)
         row.retry_intervals_seconds = schedule; row.retry_started_at = now
         row.next_attempt_at = now + timedelta(seconds=schedule[0]); row.last_error = None
         db.commit(); db.refresh(row)
         return mail_out(row)
+
+@app.post("/api/v1/settings/test", response_model=SMTPTestResponse, tags=["Settings"], dependencies=[Depends(check_api_key)])
+def test_smtp_settings():
+    with SessionLocal() as db:
+        current = get_settings(db)
+    if not current.get("smtp_configured"):
+        return SMTPTestResponse(ok=False, message="SMTP settings are not configured.")
+    ok, message = test_smtp_connection(current)
+    return SMTPTestResponse(ok=ok, message=message)
+
 
 @app.get("/api/v1/settings", response_model=SettingsResponse, tags=["Settings"], dependencies=[Depends(check_api_key)])
 def read_settings():
@@ -129,7 +153,9 @@ def update_settings(payload: SettingsUpdate):
         if current["smtp_managed_by_env"] and smtp_changes:
             raise HTTPException(409, "The SMTP configuration is managed through environment variables and cannot be changed via the API.")
         if current["retry_intervals_managed_by_env"] and "retry_intervals_seconds" in values:
-            raise HTTPException(409, "The retry configuration is managed through RETRY_INTERVALS_SECONDS and cannot be changed via the API.")
+            raise HTTPException(409, "The retry schedule is managed through RETRY_INTERVALS_SECONDS and cannot be changed via the API.")
+        if current["retry_intervals_repeat_managed_by_env"] and "retry_intervals_repeat" in values:
+            raise HTTPException(409, "The retry repeat count is managed through RETRY_INTERVALS_REPEAT and cannot be changed via the API.")
         effective = {**current, **values}
         if effective["smtp_ssl"] and effective["smtp_starttls"]:
             raise HTTPException(422, "smtp_ssl and smtp_starttls cannot both be enabled at the same time")

@@ -29,6 +29,7 @@ class SettingsUpdate(BaseModel):
     smtp_starttls: Optional[bool] = None
     smtp_ssl: Optional[bool] = None
     retry_intervals_seconds: Optional[list[int]] = Field(default=None, min_length=1, max_length=100)
+    retry_intervals_repeat: Optional[int] = Field(default=None, ge=0, le=99)
     poll_interval_seconds: Optional[int] = Field(default=None, ge=1, le=300)
 
     @model_validator(mode="after")
@@ -36,9 +37,9 @@ class SettingsUpdate(BaseModel):
         values = self.retry_intervals_seconds
         if values is not None:
             if any(value < 0 or value > 31536000 for value in values):
-                raise ValueError("Retry intervals must be between 0 and 31,536,000 seconds")
+                raise ValueError("Retry offsets must be between 0 and 31,536,000 seconds")
             if values != sorted(values):
-                raise ValueError("Retry intervals must be sorted in ascending order; duplicate values are allowed")
+                raise ValueError("Retry offsets must be sorted in ascending order; duplicate values are allowed")
         return self
 
 class SettingsResponse(BaseModel):
@@ -56,6 +57,9 @@ class SettingsResponse(BaseModel):
     retry_intervals_configured: bool
     retry_intervals_source: str
     retry_intervals_managed_by_env: bool
+    retry_intervals_repeat: int
+    retry_intervals_repeat_managed_by_env: bool
+    sent_email_retention_days: int
     poll_interval_seconds: int
 
 class MailResponse(BaseModel):
@@ -84,3 +88,8 @@ class QueuePage(BaseModel):
     limit: int
     offset: int
     items: list[MailResponse]
+
+
+class SMTPTestResponse(BaseModel):
+    ok: bool
+    message: str

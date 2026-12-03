@@ -2,10 +2,12 @@ import base64
 import logging
 import smtplib
 import ssl
+import socket
+import time
 from datetime import timedelta
 from email.message import EmailMessage
 from email.utils import formatdate
-from sqlalchemy import select, update
+from sqlalchemy import select, update, delete
 from app.database import SessionLocal
 from app.models import Mail, Setting, utcnow
 from app.crypto import encrypt_secret, decrypt_secret
@@ -17,6 +19,8 @@ DEFAULTS = {
     "smtp_password": None, "smtp_from": "mail-service@example.com",
     "smtp_starttls": True, "smtp_ssl": False,
     "poll_interval_seconds": app_settings.poll_interval_seconds,
+    "retry_intervals_repeat": 0,
+    "sent_email_retention_days": app_settings.sent_email_retention_days,
 }
 
 
@@ -40,12 +44,30 @@ def retry_intervals_env_config():
     if not values or len(values) > 100:
         raise RuntimeError("RETRY_INTERVALS_SECONDS must contain between 1 and 100 values")
     if any(value < 0 or value > 31536000 for value in values):
-        raise RuntimeError("Retry intervals must be between 0 and 31,536,000 seconds")
+        raise RuntimeError("Retry offsets must be between 0 and 31,536,000 seconds")
     if values != sorted(values):
         raise RuntimeError(
             "RETRY_INTERVALS_SECONDS must be sorted in ascending order; duplicate values are allowed"
         )
     return values
+
+
+def retry_intervals_repeat_env_config():
+    """Return the ENV-managed retry schedule repeat count, or None when unset."""
+    return app_settings.retry_intervals_repeat
+
+
+def expand_retry_schedule(offsets: list[int], repeat: int = 0) -> list[int]:
+    """Repeat an absolute-offset schedule, shifting each cycle by its last offset."""
+    if not offsets:
+        return []
+    cycle_length = offsets[-1]
+    expanded = []
+    for cycle in range(repeat + 1):
+        expanded.extend(offset + cycle * cycle_length for offset in offsets)
+    if len(expanded) > 10000:
+        raise ValueError("The expanded retry schedule must not exceed 10,000 attempts")
+    return expanded
 
 
 def smtp_env_config():
@@ -70,6 +92,7 @@ def smtp_env_config():
 def get_settings(db):
     stored = {row.key: row.value for row in db.scalars(select(Setting)).all()}
     result = {**DEFAULTS, **stored}
+    result["retry_intervals_repeat"] = result.get("retry_intervals_repeat") or 0
     result["smtp_password"] = decrypt_secret(result.get("smtp_password"))
     retry_env = retry_intervals_env_config()
     if retry_env is not None:
@@ -80,6 +103,10 @@ def get_settings(db):
         result["retry_intervals_source"] = "api" if retry_values else "unconfigured"
     result["retry_intervals_configured"] = bool(result.get("retry_intervals_seconds"))
     result["retry_intervals_managed_by_env"] = retry_env is not None
+    repeat_env = retry_intervals_repeat_env_config()
+    if repeat_env is not None:
+        result["retry_intervals_repeat"] = repeat_env
+    result["retry_intervals_repeat_managed_by_env"] = repeat_env is not None
     env_config = smtp_env_config()
     if env_config is not None:
         result.update(env_config)
@@ -140,6 +167,77 @@ def send_mail(mail: Mail, settings: dict):
             server.send_message(msg, to_addrs=recipients)
 
 
+def test_smtp_connection(config: dict) -> tuple[bool, str]:
+    """Connect, negotiate TLS and authenticate without sending a message."""
+    host = config.get("smtp_host")
+    if not host:
+        return False, "SMTP host is not configured."
+    server = None
+    context = ssl.create_default_context()
+    try:
+        if config.get("smtp_ssl"):
+            server = smtplib.SMTP_SSL(timeout=10, context=context)
+            server.connect(host, config["smtp_port"])
+        else:
+            server = smtplib.SMTP(timeout=10)
+            server.connect(host, config["smtp_port"])
+            server.ehlo()
+            if config.get("smtp_starttls"):
+                server.starttls(context=context)
+                server.ehlo()
+        if config.get("smtp_username"):
+            server.login(config["smtp_username"], config.get("smtp_password") or "")
+        server.quit()
+        server = None
+        return True, "SMTP connection and authentication successful."
+    except ssl.SSLCertVerificationError:
+        return False, "TLS certificate verification failed."
+    except ssl.SSLError:
+        return False, "TLS negotiation failed."
+    except smtplib.SMTPAuthenticationError as exc:
+        return False, f"SMTP authentication rejected ({exc.smtp_code})."
+    except smtplib.SMTPNotSupportedError:
+        return False, "The SMTP server does not support the requested TLS operation."
+    except smtplib.SMTPConnectError as exc:
+        return False, f"SMTP connection rejected ({exc.smtp_code})."
+    except (socket.timeout, TimeoutError):
+        return False, "Connection to the SMTP server timed out."
+    except socket.gaierror:
+        return False, "SMTP server could not be resolved."
+    except (ConnectionRefusedError, ConnectionError, OSError):
+        return False, "SMTP server is unreachable."
+    except smtplib.SMTPResponseException as exc:
+        return False, f"SMTP server returned an error ({exc.smtp_code})."
+    except smtplib.SMTPException:
+        return False, "SMTP protocol error while testing the connection."
+    except Exception:
+        log.exception("Unexpected error while testing SMTP connectivity")
+        return False, "Unexpected error while testing the SMTP connection."
+    finally:
+        if server is not None:
+            try:
+                server.close()
+            except Exception:
+                pass
+
+
+def cleanup_sent_emails() -> int:
+    """Delete sent email records older than the configured retention period."""
+    retention_days = app_settings.sent_email_retention_days
+    if retention_days == 0:
+        return 0
+    cutoff = utcnow() - timedelta(days=retention_days)
+    with SessionLocal() as db:
+        result = db.execute(
+            delete(Mail).where(Mail.status == "sent", Mail.sent_at.is_not(None), Mail.sent_at < cutoff)
+        )
+        db.commit()
+        deleted_count = result.rowcount or 0
+        if deleted_count:
+            log.info("Deleted %s sent email record(s) older than %s days", deleted_count, retention_days)
+        return deleted_count
+
+
 def process_one():
     with SessionLocal() as db:
         settings = get_settings(db)
@@ -147,7 +245,7 @@ def process_one():
         if not settings["smtp_configured"] or not settings["retry_intervals_configured"]:
             return settings["poll_interval_seconds"]
         now = utcnow()
-        db.execute(update(Mail).where(Mail.status == "sending", Mail.locked_at < now - timedelta(minutes=10)).values(status="queued", locked_at=None, next_attempt_at=now, last_error="Worker-Neustart während des Versandversuchs; erneuter Versuch"))
+        db.execute(update(Mail).where(Mail.status == "sending", Mail.locked_at < now - timedelta(minutes=10)).values(status="queued", locked_at=None, next_attempt_at=now, last_error="The worker restarted during delivery; the email has been scheduled for another attempt."))
         db.commit()
         ready_query = (
             select(Mail)
@@ -215,8 +313,16 @@ def process_one():
     return 0
 
 def worker_loop(stop_event):
-    log.info("Mail worker gestartet")
+    log.info("Mail worker started")
+    next_retention_cleanup = 0.0
     while not stop_event.is_set():
+        now_monotonic = time.monotonic()
+        if now_monotonic >= next_retention_cleanup:
+            try:
+                cleanup_sent_emails()
+            except Exception:
+                log.exception("Sent email retention cleanup failed")
+            next_retention_cleanup = now_monotonic + 3600
         try:
             delay = process_one()
         except Exception:

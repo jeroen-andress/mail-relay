@@ -27,7 +27,9 @@ class Settings(BaseSettings):
     smtp_ssl: bool = False
 
     retry_intervals_seconds: str | None = None
+    retry_intervals_repeat: int | None = Field(default=None, ge=0, le=99)
     poll_interval_seconds: int = Field(default=5, ge=1, le=300)
+    sent_email_retention_days: int = Field(default=7, ge=0, le=36500)
 
     @field_validator("database_url")
     @classmethod
