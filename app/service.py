@@ -176,10 +176,19 @@ def test_smtp_connection(config: dict) -> tuple[bool, str]:
     context = ssl.create_default_context()
     try:
         if config.get("smtp_ssl"):
-            server = smtplib.SMTP_SSL(timeout=10, context=context)
+            server = smtplib.SMTP_SSL(
+                host,
+                config["smtp_port"],
+                timeout=10,
+                context=context
+            )
             server.connect(host, config["smtp_port"])
         else:
-            server = smtplib.SMTP(timeout=10)
+            server = smtplib.SMTP(
+                host,
+                config["smtp_port"],
+                timeout=10
+            )
             server.connect(host, config["smtp_port"])
             server.ehlo()
             if config.get("smtp_starttls"):
