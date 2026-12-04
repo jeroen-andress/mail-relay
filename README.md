@@ -1,6 +1,6 @@
 # Mail Relay
 
-Mail-relay is a standalone SMTP email delivery service built with FastAPI, SQLAlchemy 2.0, and `pydantic-settings`. It stores outgoing messages in a database-backed queue, sends them sequentially, retries failed deliveries according to an absolute retry schedule, and exposes a REST API for configuration and monitoring.
+Mail-relay is a standalone SMTP email delivery service built with FastAPI, SQLAlchemy 2.0, and `pydantic-settings`. It stores outgoing messages in a database-backed queue, sends them sequentially, retries failed deliveries according to an absolute retry schedule, supports priorities and idempotent submissions, enforces optional SMTP send limits, and exposes a REST API for configuration and monitoring.
 
 ## Quick start with SQLite and Docker
 
@@ -26,7 +26,7 @@ Mail-relay is a standalone SMTP email delivery service built with FastAPI, SQLAl
    docker compose -f compose.sqlite.yaml up -d --build
    ```
 
-The SQLite database is stored locally at `./data/mail-relay.db`.
+The SQLite database is stored locally at `./data/mail-relay.db`. This local setup publishes port 8000 for development and testing. For a container-only deployment, use `compose.internal.yaml` as described below.
 
 - Swagger UI: <http://localhost:8000/docs>
 - OpenAPI schema: <http://localhost:8000/openapi.json>
@@ -80,7 +80,7 @@ SQLite is intended for local testing and a single Mail-relay instance. Use Postg
 
 ### Database initialization
 
-At startup, SQLAlchemy runs `Base.metadata.create_all()` to create missing tables. Existing tables are not altered or migrated automatically. Schema changes to an existing installation require a deliberate manual database update.
+At startup, SQLAlchemy runs `Base.metadata.create_all()` and applies the additive 1.6.0 schema updates required for priority and idempotency fields. Existing email records receive the default priority `normal`. No existing email content or delivery state is rewritten.
 
 ## API overview
 
@@ -88,7 +88,7 @@ All endpoints below are protected by `X-API-Key`, except for `/health`.
 
 | Method | Endpoint | Description |
 |---|---|---|
-| `POST` | `/api/v1/emails` | Add an email to the queue |
+| `POST` | `/api/v1/emails` | Add an email to the queue (supports priority and `Idempotency-Key`) |
 | `GET` | `/api/v1/emails` | List emails with pagination and optional status filter |
 | `GET` | `/api/v1/emails/{id}` | Get an email and its delivery status |
 | `DELETE` | `/api/v1/emails/{id}` | Delete an email unless it is currently being sent |
@@ -98,7 +98,7 @@ All endpoints below are protected by `X-API-Key`, except for `/health`.
 | `GET` | `/api/v1/settings` | Read effective settings and configuration sources |
 | `PATCH` | `/api/v1/settings` | Update API-managed SMTP and retry settings |
 | `POST` | `/api/v1/settings/test` | Test SMTP connectivity and authentication without sending an email |
-| `GET` | `/api/v1/stats` | Alias for the queue overview |
+| `GET` | `/api/v1/stats` | Queue, daily, delivery-performance, and rate-limit statistics |
 
 ### Submit an email
 
@@ -106,7 +106,8 @@ All endpoints below are protected by `X-API-Key`, except for `/health`.
 curl -X POST http://localhost:8000/api/v1/emails \
   -H "Content-Type: application/json" \
   -H "X-API-Key: YOUR_API_KEY" \
-  -d '{"to":["recipient@example.com"],"subject":"Test","text":"Hello from Mail-relay"}'
+  -H "Idempotency-Key: order-12345-confirmation" \
+  -d '{"to":["recipient@example.com"],"subject":"Test","text":"Hello from Mail-relay","priority":"high"}'
 ```
 
 HTML, CC, BCC, and Base64-encoded attachments are also supported.
@@ -139,6 +140,61 @@ curl -X DELETE http://localhost:8000/api/v1/emails/123 \
 ```
 
 Queued, failed, and sent emails can be deleted. An email with status `sending` cannot be deleted and returns `409 Conflict`.
+
+## Priority and idempotency
+
+Each email can use the `priority` field with one of these values:
+
+- `high`
+- `normal` (default)
+- `low`
+
+The worker always selects due emails by priority first, then FIFO by creation time within the same priority. An email that is already being sent is never interrupted by a newly queued higher-priority email.
+
+Optionally provide an `Idempotency-Key` HTTP header when submitting an email:
+
+```http
+POST /api/v1/emails
+X-API-Key: YOUR_API_KEY
+Idempotency-Key: order-12345-confirmation
+```
+
+Submitting the same key with the same payload returns the original email record and does not enqueue a duplicate. Reusing the key with a different payload returns `409 Conflict`. Keys are unique across the Mail-relay instance and remain reserved while the corresponding email record exists.
+
+## SMTP send limits
+
+Set `MAX_EMAILS_PER_MINUTE` and/or `MAX_EMAILS_PER_HOUR` to limit SMTP delivery attempts globally. `0` means unlimited. The worker leaves messages in the queue when a limit is reached and resumes automatically when capacity becomes available. The limits count SMTP attempts, including attempts that fail, to avoid exceeding the configured outbound request rate. The attempt timestamps are retained for one hour.
+
+```dotenv
+MAX_EMAILS_PER_MINUTE=60
+MAX_EMAILS_PER_HOUR=1000
+```
+
+## Internal Docker deployment
+
+For a deployment where Mail-relay must not be reachable through a host port, create a shared external Docker network once:
+
+```bash
+docker network create backend
+```
+
+Start Mail-relay using the internal Compose file:
+
+```bash
+docker compose -f compose.internal.yaml up -d --build
+```
+
+The service exposes port `8000` only to containers attached to the `backend` network. There is no `ports` mapping. Other containers that need to send email must also join that network and can call:
+
+```text
+http://mail-relay:8000
+```
+
+Keep the `X-API-Key` header enabled even on the internal network. If your application uses a different shared network name, change the external network name in `compose.internal.yaml` accordingly.
+
+## Statistics endpoint
+
+`GET /api/v1/stats` returns JSON for a separate monitoring application. It includes queue counts, daily accepted/sent/failed counts, average delivery time, and current send-attempt usage against the configured rate limits. `sent` means the SMTP server accepted the message; it does not prove delivery to the recipient's inbox.
 
 ## Retry schedule
 

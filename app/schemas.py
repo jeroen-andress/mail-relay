@@ -14,8 +14,11 @@ class MailCreate(BaseModel):
     text: Optional[str] = None
     html: Optional[str] = None
     attachments: list[Attachment] = []
+    priority: str = "normal"
     @model_validator(mode="after")
     def body_required(self):
+        if self.priority not in {"high", "normal", "low"}:
+            raise ValueError("Priority must be one of: high, normal, low")
         if self.text is None and self.html is None:
             raise ValueError("At least one of the fields 'text' or 'html' must be provided.")
         return self
@@ -61,10 +64,13 @@ class SettingsResponse(BaseModel):
     retry_intervals_repeat_managed_by_env: bool
     sent_email_retention_days: int
     poll_interval_seconds: int
+    max_emails_per_minute: int
+    max_emails_per_hour: int
 
 class MailResponse(BaseModel):
     id: int
     status: str
+    priority: str = "normal"
     subject: str | None = None
     recipients: list[str] = []
     attempts: int

@@ -30,6 +30,8 @@ class Settings(BaseSettings):
     retry_intervals_repeat: int | None = Field(default=None, ge=0, le=99)
     poll_interval_seconds: int = Field(default=5, ge=1, le=300)
     sent_email_retention_days: int = Field(default=7, ge=0, le=36500)
+    max_emails_per_minute: int = Field(default=0, ge=0)
+    max_emails_per_hour: int = Field(default=0, ge=0)
 
     @field_validator("database_url")
     @classmethod
